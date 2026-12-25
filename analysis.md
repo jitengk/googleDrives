@@ -2,15 +2,12 @@
 Index: 1 Decided | 2 Proposed, awaiting GO | 3 Rejected | 4 Open | 5 Feasibility
 
 ## 1 Decided
-- Own desktop app on the Drive API. Local database to speed browse and search (not built).
+- Own desktop app on the Drive API. One view for all accounts.
+- Encrypted local database. Sync only on demand. No two-way folder sync, no edit-in-place.
 
 ## 2 Proposed, awaiting GO
-Replace two panes with one view for all accounts:
-- Left tree: All accounts, then each account and folders. Right: one list with Account column.
-- Mixed selection across accounts; each action uses the file's own account.
-- Upload to one or more accounts. Send to... for copy or move to a chosen account and folder.
-- Later: search, storage per account, duplicates by checksum.
-Owner reason: two panes only make sense for move; wants all operations on multiple accounts.
+- Stage 2: folder copy/move, folder upload, restore, permanent delete, sharing, shared with me.
+- Stage 3: star, details, versions, duplicates, pause/cancel/resume.
 
 ## 3 Rejected
 - Browser profiles (not an app). Web UI. rclone alone (not all operations; last Windows 7 version 1.63.1).

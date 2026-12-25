@@ -1,22 +1,29 @@
-"""Two-pane Google Drive manager for Windows (Python 3.8)."""
+"""Multi-account Google Drive manager for Windows (Python 3.8)."""
 import ctypes
 import hashlib
 import json
 import os
 import queue
 import threading
+import time
 import tkinter as tk
 from ctypes import wintypes
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
+from cache import Cache
+
+VERSION = "0.2"
+
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 APP_DIR = os.path.join(os.environ["APPDATA"], "GDriveApp")
 TOKENS = os.path.join(APP_DIR, "tokens.bin")
+CACHE = os.path.join(APP_DIR, "cache.db")
+FIELDS = "id,name,mimeType,size,parents,ownedByMe,md5Checksum,trashed"
 SECRET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client_secret.json")
 FOLDER = "application/vnd.google-apps.folder"
 CHUNK = 5 * 1024 * 1024
@@ -73,17 +80,52 @@ def run(request):
     return request.execute(num_retries=RETRIES)
 
 
-def list_folder(svc, folder_id):
-    files, page = [], None
-    while True:
-        res = run(svc.files().list(
-            q="'%s' in parents and trashed=false" % folder_id,
-            orderBy="folder,name", pageSize=1000, pageToken=page,
-            fields="nextPageToken,files(id,name,mimeType,size,ownedByMe,md5Checksum)"))
-        files += res.get("files", [])
-        page = res.get("nextPageToken")
-        if not page:
-            return files
+def size_text(value):
+    value = float(value)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024:
+            return "%.1f %s" % (value, unit)
+        value /= 1024
+    return "%.1f TB" % value
+
+
+def sync(cache, acct, svc, full=False):
+    """Full read the first time, afterwards only changes since the last sync."""
+    token = None if full else cache.info(acct).get("page")
+    if token is None:
+        token = run(svc.changes().getStartPageToken())["startPageToken"]
+        root_id = run(svc.files().get(fileId="root", fields="id"))["id"]
+        items, page = [], None
+        while True:
+            res = run(svc.files().list(q="trashed=false", pageSize=1000, pageToken=page,
+                                       fields="nextPageToken,files(%s)" % FIELDS))
+            items += res.get("files", [])
+            page = res.get("nextPageToken")
+            if not page:
+                break
+        with cache.lock:
+            cache.clear(acct)
+            for item in items:
+                cache.put(acct, item)
+            cache.set_info(acct, root=root_id, page=token)
+    else:
+        while True:
+            res = run(svc.changes().list(
+                pageToken=token, pageSize=1000, includeRemoved=True, spaces="drive",
+                fields="nextPageToken,newStartPageToken,"
+                       "changes(fileId,removed,file(%s))" % FIELDS))
+            for change in res.get("changes", []):
+                item = change.get("file")
+                if change.get("removed") or (item and item.get("trashed")):
+                    cache.delete(acct, change["fileId"])
+                elif item:
+                    cache.put(acct, item)
+            token = res.get("nextPageToken") or res["newStartPageToken"]
+            cache.set_info(acct, page=token)
+            if "newStartPageToken" in res:
+                break
+    about = run(svc.about().get(fields="storageQuota"))
+    cache.set_info(acct, quota=about["storageQuota"], synced=time.strftime("%Y-%m-%d %H:%M"))
 
 
 def file_md5(path):
@@ -141,7 +183,7 @@ def upload(svc, path, parent, report):
     name = os.path.basename(path)
     media = MediaFileUpload(path, chunksize=CHUNK, resumable=os.path.getsize(path) > 0)
     request = svc.files().create(body={"name": name, "parents": [parent]},
-                                 media_body=media, fields="id,md5Checksum")
+                                 media_body=media, fields=FIELDS)
     if media.resumable():
         result = None
         while result is None:
@@ -152,6 +194,7 @@ def upload(svc, path, parent, report):
         result = run(request)
     if result.get("md5Checksum") != file_md5(path):
         raise IOError("Uploaded, but checksum differs: " + name)
+    return result
 
 
 def find_permission(svc, file_id, email):
@@ -177,8 +220,8 @@ def copy_across(src, dst, item, email, parent):
             fileId=item["id"], sendNotificationEmail=False, fields="id",
             body={"type": "user", "role": "reader", "emailAddress": email}))["id"]
     try:
-        run(dst.files().copy(fileId=item["id"],
-                             body={"name": item["name"], "parents": [parent]}))
+        return run(dst.files().copy(fileId=item["id"], fields=FIELDS,
+                                    body={"name": item["name"], "parents": [parent]}))
     finally:
         if added:
             run(src.permissions().delete(fileId=item["id"], permissionId=added))
@@ -221,251 +264,372 @@ def transfer(src, dst, item, src_email, dst_email, parent):
         raise IOError("Transfer accepted, but cleanup failed for %s: %s" % (item["name"], exc))
 
 
-class Pane(ttk.Frame):
-    def __init__(self, app, master):
-        super().__init__(master, padding=4)
-        self.app, self.stack, self.items, self.request = app, ["root"], {}, 0
-        top = ttk.Frame(self)
-        top.pack(fill="x")
-        self.account = ttk.Combobox(top, state="readonly", width=30)
-        self.account.pack(side="left", fill="x", expand=True)
-        self.account.bind("<<ComboboxSelected>>", lambda e: self.open_root())
-        ttk.Button(top, text="Up", command=self.up).pack(side="left")
-        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left")
-        self.tree = ttk.Treeview(self, columns=("size",), selectmode="extended")
-        self.tree.heading("#0", text="Name")
-        self.tree.heading("size", text="Size")
-        self.tree.column("size", width=90, anchor="e", stretch=False)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<Double-1>", self.enter)
-
-    def open_root(self):
-        self.stack = ["root"]
-        self.refresh()
-
-    def up(self):
-        if len(self.stack) > 1:
-            self.stack.pop()
-            self.refresh()
-
-    def enter(self, _event):
-        item = self.items.get(self.tree.focus())
-        if item and item["mimeType"] == FOLDER:
-            self.stack.append(item["id"])
-            self.refresh()
-
-    def refresh(self):
-        self.tree.delete(*self.tree.get_children())
-        self.items = {}
-        self.request += 1
-        email, folder, number = self.account.get(), self.stack[-1], self.request
-        if not email:
-            return
-        token = self.app.tokens[email]
-        # Listing runs on its own thread so browsing works during transfers.
-        self.app.background(lambda: list_folder(service(token), folder),
-                            lambda files: self.show(number, files))
-
-    def show(self, number, files):
-        if number != self.request:
-            return  # A newer listing was requested meanwhile.
-        for f in files:
-            folder = f["mimeType"] == FOLDER
-            size = "%.1f KB" % (int(f["size"]) / 1024) if "size" in f else ""
-            self.tree.insert("", "end", iid=f["id"], values=(size,),
-                             text=("[+] " if folder else "") + f["name"])
-            self.items[f["id"]] = f
-
-    def selected(self):
-        return [self.items[i] for i in self.tree.selection()]
-
-
 class App:
     def __init__(self, root):
-        self.root, self.events, self.busy = root, queue.Queue(), False
+        self.root, self.events, self.jobs, self.pending = root, queue.Queue(), queue.Queue(), 0
         self.tokens = load_tokens()
-        root.title("Drive Manager")
-        root.geometry("1000x600")
-        bar = ttk.Frame(root, padding=4)
-        bar.pack(fill="x")
-        for text, command in (("Add account", self.add), ("Upload", self.upload),
-                              ("Download", self.download), ("Copy  >", self.copy),
-                              ("Move (change owner)  >", self.move),
-                              ("Trash", self.trash)):
-            ttk.Button(bar, text=text, command=command).pack(side="left", padx=2)
-        ttk.Label(root, text="Actions use the pane you last clicked. "
-                             "Copy and Move send to the other pane.").pack()
-        self.status = tk.StringVar(value="Ready")
-        ttk.Label(root, textvariable=self.status, anchor="w").pack(side="bottom", fill="x")
+        self.cache = Cache(CACHE, lambda b: dpapi(b, True), lambda b: dpapi(b, False))
+        self.nodes, self.rows = {}, {}
+        root.title("Drive Manager " + VERSION)
+        root.geometry("1100x650")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        bars = [ttk.Frame(root, padding=2), ttk.Frame(root, padding=2)]
+        for bar, names in zip(bars, (("Add account", "Remove account", "Sync selected", "Sync all"),
+                                     ("Upload", "Download", "New folder", "Rename", "Copy to",
+                                      "Move to", "Trash"))):
+            bar.pack(fill="x")
+            for name in names:
+                command = getattr(self, name.lower().replace(" ", "_"))
+                ttk.Button(bar, text=name, command=command).pack(side="left", padx=2)
+        self.find = tk.StringVar()
+        entry = ttk.Entry(bars[0], textvariable=self.find, width=25)
+        entry.pack(side="right")
+        entry.bind("<Return>", lambda e: self.show())
+        ttk.Label(bars[0], text="Search (Enter)").pack(side="right")
+        self.space, self.status = tk.StringVar(), tk.StringVar(value="Ready")
+        ttk.Label(root, textvariable=self.status).pack(side="bottom", fill="x")
+        ttk.Label(root, textvariable=self.space).pack(side="bottom", fill="x")
         split = ttk.PanedWindow(root, orient="horizontal")
         split.pack(fill="both", expand=True)
-        self.panes = [Pane(self, split), Pane(self, split)]
-        self.active = self.panes[0]
-        for pane in self.panes:
-            split.add(pane, weight=1)
-            pane.tree.bind("<Button-1>", lambda e, p=pane: setattr(self, "active", p), add="+")
-        self.fill_accounts()
+        self.tree = ttk.Treeview(split, show="tree", selectmode="browse")
+        self.list = ttk.Treeview(split, columns=("account", "size"), selectmode="extended")
+        for column, title in (("#0", "Name"), ("account", "Account"), ("size", "Size")):
+            self.list.heading(column, text=title)
+        split.add(self.tree, weight=1)
+        split.add(self.list, weight=3)
+        self.tree.bind("<<TreeviewSelect>>", self.browse)
+        self.list.bind("<Double-1>", self.enter)
+        self.reload()
+        if self.cache.damaged:
+            self.status.set("Local database unreadable. Press Sync all.")
+        threading.Thread(target=self.work, daemon=True).start()
         self.poll()
 
-    def fill_accounts(self):
-        for pane in self.panes:
-            pane.account["values"] = sorted(self.tokens)
+    # ---- views (local database only, no network) ----
+    def fill_tree(self, tree, nodes):
+        nodes.clear()
+        nodes[tree.insert("", "end", text="All accounts", open=True)] = None
 
-    def background(self, work, done=None):
-        def target():
+        def add(parent, acct, folder):
+            for item in self.cache.children(acct, folder):
+                if item["mimeType"] == FOLDER:
+                    iid = tree.insert(parent, "end", text=item["name"])
+                    nodes[iid] = (acct, item["id"])
+                    add(iid, acct, item["id"])
+
+        for acct in sorted(self.tokens):
+            root_id = self.cache.info(acct).get("root", "")
+            iid = tree.insert(next(iter(nodes)), "end", text=acct, open=True)
+            nodes[iid] = (acct, root_id)
+            add(iid, acct, root_id)
+
+    def reload(self):
+        current = self.current()
+        opened = {self.nodes.get(i) for i in self.walk("") if self.tree.item(i, "open")}
+        self.tree.delete(*self.tree.get_children())
+        self.fill_tree(self.tree, self.nodes)
+        for iid, node in self.nodes.items():
+            if node in opened:
+                self.tree.item(iid, open=True)
+            if node == current:
+                self.tree.selection_set(iid)
+                self.tree.see(iid)
+        lines, total, free = [], 0, 0
+        for acct in sorted(self.tokens):
+            info = self.cache.info(acct)
+            quota = info.get("quota", {})
+            used, limit = int(quota.get("usage", 0)), int(quota.get("limit", 0))
+            total, free = total + limit, free + max(limit - used, 0)
+            lines.append("%s: %s used of %s, %s free, %s in Trash, synced %s" % (
+                acct, size_text(used), size_text(limit), size_text(max(limit - used, 0)),
+                size_text(quota.get("usageInDriveTrash", 0)), info.get("synced", "never")))
+        lines.append("All accounts: %s free of %s" % (size_text(free), size_text(total)))
+        self.space.set("\n".join(lines))
+        self.show()
+
+    def walk(self, parent):
+        for iid in self.tree.get_children(parent):
+            yield iid
+            yield from self.walk(iid)
+
+    def current(self):
+        chosen = self.tree.selection()
+        return self.nodes.get(chosen[0]) if chosen else None
+
+    def browse(self, _event):
+        self.find.set("")
+        self.show()
+
+    def show(self):
+        node, text = self.current(), self.find.get().strip()
+        if text:
+            found = self.cache.search(text)
+        else:
+            places = [node] if node else [(a, self.cache.info(a).get("root", ""))
+                                          for a in sorted(self.tokens)]
+            found = [(a, i) for a, folder in places for i in self.cache.children(a, folder)]
+        found.sort(key=lambda row: row[1]["mimeType"] != FOLDER)
+        self.list.delete(*self.list.get_children())
+        self.rows = {}
+        for acct, item in found:
+            name = ("[+] " if item["mimeType"] == FOLDER else "") + item["name"]
+            size = size_text(item["size"]) if "size" in item else ""
+            self.rows[self.list.insert("", "end", text=name, values=(acct, size))] = (acct, item)
+
+    def enter(self, _event):
+        row = self.rows.get(self.list.focus())
+        if row and row[1]["mimeType"] == FOLDER:
+            for iid, node in self.nodes.items():
+                if node == (row[0], row[1]["id"]):
+                    self.tree.see(iid)
+                    self.tree.selection_set(iid)
+
+    def selected(self):
+        rows = [self.rows[i] for i in self.list.selection()]
+        if not rows:
+            messagebox.showinfo("Select", "Select one or more items in the list.")
+        return rows
+
+    def pick(self, title, many=False):
+        """Ask for destination folder(s). Returns [(account, folder_id)]."""
+        window, nodes, result = tk.Toplevel(self.root), {}, []
+        window.title(title)
+        window.geometry("420x450")
+        tree = ttk.Treeview(window, show="tree", selectmode="extended" if many else "browse")
+        tree.pack(fill="both", expand=True)
+        self.fill_tree(tree, nodes)
+
+        def accept():
+            result.extend(nodes[i] for i in tree.selection() if nodes[i])
+            window.destroy()
+
+        ttk.Button(window, text="OK", command=accept).pack()
+        window.grab_set()
+        self.root.wait_window(window)
+        return result
+
+    # ---- job queue ----
+    def submit(self, label, steps):
+        """Run (name, function) steps in order, one job at a time."""
+        def job():
+            errors = []
+            for number, (name, step) in enumerate(steps, 1):
+                self.report("%s %d/%d: %s" % (label, number, len(steps), name))
+                try:
+                    step()
+                except Exception as exc:  # Reported per item; the rest continue.
+                    errors.append("%s: %s" % (name, exc))
             try:
-                result = work()
-                self.events.put((done, result))
-            except Exception as exc:  # Shown to the user on the UI thread.
-                self.events.put((self.fail, str(exc)))
-        threading.Thread(target=target, daemon=True).start()
+                self.cache.save()
+            except Exception as exc:
+                errors.append("Saving local database: %s" % exc)
+            self.events.put((self.finished, (label, len(steps), errors)))
+
+        self.pending += 1
+        self.jobs.put(job)
+
+    def work(self):
+        while True:
+            self.jobs.get()()
+
+    def finished(self, outcome):
+        label, count, errors = outcome
+        self.pending -= 1
+        self.status.set("%s: %d done, %d failed" % (label, count - len(errors), len(errors)))
+        self.reload()
+        if errors:
+            messagebox.showerror(label, "\n".join(errors[:15]))
 
     def poll(self):
         while not self.events.empty():
             callback, value = self.events.get()
-            if callback:
-                callback(value)
+            callback(value)
         self.root.after(100, self.poll)
-
-    def fail(self, message):
-        self.status.set("Error")
-        messagebox.showerror("Error", message)
 
     def report(self, text):
         self.events.put((self.status.set, text))
 
-    def job(self, label, work):
-        """Run one change at a time."""
-        if self.busy:
-            messagebox.showinfo("Busy", "Wait for the current task to finish.")
-            return
-        self.busy = True
-        self.status.set(label + "...")
+    def close(self):
+        if self.pending:
+            messagebox.showinfo("Busy", "Wait for the current tasks to finish.")
+        else:
+            self.root.destroy()
 
-        def safe():
-            try:
-                work()
-                return label + " finished", None
-            except Exception as exc:
-                return label + " stopped", str(exc)
+    def svc(self, acct):
+        return service(self.tokens[acct])
 
-        def done(outcome):
-            self.busy = False
-            self.status.set(outcome[0])
-            self.fill_accounts()
-            for pane in self.panes:
-                pane.refresh()
-            if outcome[1]:
-                messagebox.showerror(label, outcome[1])
+    def quota(self, acct, svc):
+        about = run(svc.about().get(fields="storageQuota"))
+        self.cache.set_info(acct, quota=about["storageQuota"])
 
-        self.background(safe, done)
+    def fresh(self, svc, item):
+        now = run(svc.files().get(fileId=item["id"], fields=FIELDS))
+        if now.get("trashed") or now["name"] != item["name"]:
+            raise ValueError("Changed on Drive. Press Sync.")
+        return now
 
-    def add(self):
+    # ---- actions ----
+    def add_account(self):
         if not os.path.exists(SECRET):
-            return self.fail("Put client_secret.json next to the program.")
+            return messagebox.showerror("Error", "Put client_secret.json next to the program.")
 
-        def work():
+        def step():
             flow = InstalledAppFlow.from_client_secrets_file(SECRET, SCOPES)
             creds = flow.run_local_server(port=0, prompt="consent select_account",
                                           timeout_seconds=300)
-            svc = build("drive", "v3", credentials=creds, cache_discovery=False)
-            email = run(svc.about().get(fields="user(emailAddress)"))["user"]["emailAddress"]
-            self.tokens[email] = creds.to_json()
+            svc = service(creds.to_json())
+            acct = run(svc.about().get(fields="user(emailAddress)"))["user"]["emailAddress"]
+            self.tokens[acct] = creds.to_json()
             save_tokens(self.tokens)
+            sync(self.cache, acct, svc, full=True)
 
-        self.job("Adding account (finish in browser)", work)
+        self.submit("Add account", [("finish sign-in in the browser", step)])
 
-    def selection(self, files_only=True):
-        pane = self.active
-        items = pane.selected()
-        if not pane.account.get() or not items:
-            messagebox.showinfo("Select", "Select an account and at least one item.")
-            return None
-        if files_only and any(i["mimeType"] == FOLDER for i in items):
-            messagebox.showinfo("Folders", "This test version handles files only.")
-            return None
-        return pane, items
+    def remove_account(self):
+        node = self.current()
+        if self.pending or not node:
+            return messagebox.showinfo("Remove", "Select an account in the tree when idle.")
+        acct = node[0]
+        if messagebox.askyesno("Remove", "Remove %s from this app? Drive is not touched." % acct):
+            del self.tokens[acct]
+            save_tokens(self.tokens)
+            self.cache.clear(acct, account_too=True)
+            self.cache.save()
+            self.reload()
+
+    def sync_accounts(self, accounts):
+        self.submit("Sync", [(a, lambda a=a: sync(self.cache, a, self.svc(a))) for a in accounts])
+
+    def sync_selected(self):
+        node = self.current()
+        if not node:
+            return messagebox.showinfo("Sync", "Select an account in the tree.")
+        self.sync_accounts([node[0]])
+
+    def sync_all(self):
+        self.sync_accounts(sorted(self.tokens))
 
     def upload(self):
-        pane = self.active
-        if not pane.account.get():
-            return messagebox.showinfo("Select", "Select an account first.")
         paths = filedialog.askopenfilenames()
-        if not paths:
-            return
-        token, parent = self.tokens[pane.account.get()], pane.stack[-1]
-
-        def work():
-            svc = service(token)
+        targets = self.pick("Upload to (Ctrl+click for several)", many=True) if paths else []
+        steps = []
+        for acct, parent in targets:
             for path in paths:
-                upload(svc, path, parent, self.report)
-
-        self.job("Upload", work)
+                def step(acct=acct, parent=parent, path=path):
+                    svc = self.svc(acct)
+                    self.cache.put(acct, upload(svc, path, parent, self.report))
+                    self.quota(acct, svc)
+                steps.append(("%s > %s" % (os.path.basename(path), acct), step))
+        if steps:
+            self.submit("Upload", steps)
 
     def download(self):
-        chosen = self.selection()
-        if not chosen:
-            return
-        folder = filedialog.askdirectory()
+        rows = self.selected()
+        folder = filedialog.askdirectory() if rows else ""
         if not folder:
             return
-        pane, items = chosen
-        token = self.tokens[pane.account.get()]
+        steps = []
 
-        def work():
-            svc = service(token)
-            for item in items:
-                download(svc, item, folder, self.report)
+        def add(acct, item, target):
+            if item["mimeType"] == FOLDER:
+                target = local_path(target, item["name"])
+                os.makedirs(target)
+                for child in self.cache.children(acct, item["id"]):
+                    add(acct, child, target)
+            else:
+                steps.append((item["name"], lambda: download(
+                    self.svc(acct), item, target, self.report)))
 
-        self.job("Download", work)
+        try:
+            for acct, item in rows:
+                add(acct, item, folder)
+        except OSError as exc:
+            return messagebox.showerror("Download", str(exc))
+        self.submit("Download", steps)
 
-    def across(self, label, move):
-        chosen = self.selection()
-        if not chosen:
+    def new_folder(self):
+        node = self.current()
+        if not node:
+            return messagebox.showinfo("New folder", "Select an account or folder in the tree.")
+        name = simpledialog.askstring("New folder", "Name:", parent=self.root)
+        if name:
+            def step():
+                body = {"name": name, "mimeType": FOLDER, "parents": [node[1]]}
+                self.cache.put(node[0], run(self.svc(node[0]).files().create(
+                    body=body, fields=FIELDS)))
+            self.submit("New folder", [(name, step)])
+
+    def rename(self):
+        rows = self.selected()
+        if len(rows) != 1:
             return
-        pane, items = chosen
-        other = self.panes[1 - self.panes.index(pane)]
-        src_email, dst_email = pane.account.get(), other.account.get()
-        if not dst_email or dst_email == src_email:
-            return messagebox.showinfo("Select", "Pick a different account in the other pane.")
-        question = "%s %d file(s)\nfrom %s\nto %s?" % (label, len(items), src_email, dst_email)
-        if not messagebox.askyesno(label, question):
+        acct, item = rows[0]
+        name = simpledialog.askstring("Rename", "New name:", initialvalue=item["name"],
+                                      parent=self.root)
+        if name and name != item["name"]:
+            def step():
+                svc = self.svc(acct)
+                self.fresh(svc, item)
+                self.cache.put(acct, run(svc.files().update(
+                    fileId=item["id"], body={"name": name}, fields=FIELDS)))
+            self.submit("Rename", [(item["name"], step)])
+
+    def transfer_to(self, label, move):
+        rows = self.selected()
+        targets = self.pick(label) if rows else []
+        if not targets:
             return
-        src_token, dst_token = self.tokens[src_email], self.tokens[dst_email]
-        parent = other.stack[-1]
+        dst_acct, parent = targets[0]
+        if not messagebox.askyesno(label, "%s %d item(s) to %s?" % (label, len(rows), dst_acct)):
+            return
+        steps = [(item["name"], lambda a=acct, i=item: self.place(a, i, dst_acct, parent, move))
+                 for acct, item in rows]
+        self.submit(label, steps)
 
-        def work():
-            src, dst = service(src_token), service(dst_token)
-            for item in items:
-                self.report("%s: %s" % (label, item["name"]))
-                if move:
-                    transfer(src, dst, item, src_email, dst_email, parent)
-                else:
-                    copy_across(src, dst, item, dst_email, parent)
+    def place(self, acct, item, dst_acct, parent, move):
+        folder = item["mimeType"] == FOLDER
+        if folder and not (move and acct == dst_acct):
+            raise ValueError("Folders can only be moved inside one account in this version.")
+        src, dst = self.svc(acct), self.svc(dst_acct)
+        now = self.fresh(src, item)
+        if acct != dst_acct and not move:
+            new = copy_across(src, dst, now, dst_acct, parent)
+        elif acct != dst_acct:
+            transfer(src, dst, now, acct, dst_acct, parent)
+            self.cache.delete(acct, item["id"])
+            new = run(dst.files().get(fileId=item["id"], fields=FIELDS))
+        elif move:
+            new = run(src.files().update(
+                fileId=item["id"], addParents=parent,
+                removeParents=",".join(now.get("parents", [])), fields=FIELDS))
+        else:
+            new = run(src.files().copy(fileId=item["id"], fields=FIELDS,
+                                       body={"name": item["name"], "parents": [parent]}))
+        self.cache.put(dst_acct, new)
+        self.quota(dst_acct, dst)
+        if acct != dst_acct:
+            self.quota(acct, src)
 
-        self.job(label, work)
+    def copy_to(self):
+        self.transfer_to("Copy", False)
 
-    def copy(self):
-        self.across("Copy", False)
-
-    def move(self):
-        self.across("Move", True)
+    def move_to(self):
+        self.transfer_to("Move", True)
 
     def trash(self):
-        chosen = self.selection(files_only=False)
-        if not chosen:
+        rows = self.selected()
+        if not rows or not messagebox.askyesno("Trash", "Trash %d item(s)?" % len(rows)):
             return
-        pane, items = chosen
-        if not messagebox.askyesno("Trash", "Move %d item(s) to Drive Trash?" % len(items)):
-            return
-        token = self.tokens[pane.account.get()]
-
-        def work():
-            svc = service(token)
-            for item in items:
+        steps = []
+        for acct, item in rows:
+            def step(acct=acct, item=item):
+                svc = self.svc(acct)
+                self.fresh(svc, item)
                 run(svc.files().update(fileId=item["id"], body={"trashed": True}))
-
-        self.job("Trash", work)
+                self.cache.delete(acct, item["id"])
+                self.quota(acct, svc)
+            steps.append((item["name"], step))
+        self.submit("Trash", steps)
 
 
 def main():

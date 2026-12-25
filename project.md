@@ -9,11 +9,10 @@ Wants: all file operations on multiple accounts, long-lived login, local/Drive a
 Windows 7, Python 3.8.6. Tkinter UI. Libraries pinned in requirements.txt (resolve checked for 64-bit only).
 
 ## 3 State
-Stage 1 written (0.1): two-pane window; add account, browse, upload, download, copy, move by owner change, trash.
-Syntax checked only. Never run on Windows or against Drive.
-Missing: remove account, folder copy/move/download, PC move, rename, new folder, sharing, shared with me,
-SQLite cache, search, storage view, duplicates, resumable queue.
-Next: see analysis.md.
+0.2 (stage 1): one view of all accounts, encrypted local database, manual Sync, storage, search,
+upload, download, new folder, rename, copy, move, trash, job queue. Never run on Windows or Drive.
+Missing: folder upload, folder copy, folder move between accounts, pause/cancel/resume, restore,
+permanent delete, sharing, shared with me, star, details, versions, duplicates.
 
 ## 4 Project rules
 - Google project: External, In production (not Testing, not Personal mode). OAuth client type Desktop.
@@ -21,6 +20,7 @@ Next: see analysis.md.
 - No permanent delete without separate explicit confirmation. Verify before removing a source.
 - Move between accounts = ownership transfer, so only the new owner uses storage.
 - Each thread builds its own Drive service.
+- No automatic sync. App changes go to Drive first, then to the local database.
 
 ## 5 Known risks
 - Ownership transfer between Gmail accounts untested, especially for uploaded files.
@@ -30,7 +30,7 @@ Next: see analysis.md.
 Never commit: client_secret.json, tokens.bin, logs, *.db. Ask before deleting or moving any file.
 
 ## 7 Code map
-- gdrive_app.py (0.1, no VERSION constant yet): all code. dpapi/load_tokens/save_tokens = tokens;
-  list_folder, download, upload, copy_across, transfer = Drive actions; Pane, App = UI.
-  Change for any feature until split into modules.
+- gdrive_app.py (VERSION 0.2): tokens, sync, Drive actions, App UI. Change for features.
+- cache.py: Cache = SQLite in memory, saved encrypted. Change when stored data changes.
+- tests/test_cache.py: cache test. Run: python -m unittest discover tests
 - requirements.txt: pinned libraries. Change when a library changes.
