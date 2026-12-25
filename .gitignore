@@ -1,0 +1,5 @@
+client_secret.json
+tokens.bin
+*.log
+*.db
+__pycache__/
