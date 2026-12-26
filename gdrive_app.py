@@ -17,18 +17,22 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
-from cache import Cache
+import folders
+import layout
+from cache import FOLDER, Cache
+from chips import Chips, color_of
+from mouse import SHARED, Mouse
 
-VERSION = "0.6"
+VERSION = "0.12"
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 APP_DIR = os.path.join(os.environ["APPDATA"], "GDriveApp")
 TOKENS = os.path.join(APP_DIR, "tokens.bin")
 CACHE = os.path.join(APP_DIR, "cache.db")
+LAYOUT = os.path.join(APP_DIR, "layout.bin")
 FIELDS = ("id,name,mimeType,size,parents,ownedByMe,md5Checksum,trashed,"
           "modifiedTime,owners(emailAddress)")
 SECRET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client_secret.json")
-FOLDER = "application/vnd.google-apps.folder"
 CHUNK = 5 * 1024 * 1024
 RETRIES = 5
 OPEN_DIR = os.path.join(tempfile.gettempdir(), "GDriveApp_open")
@@ -40,6 +44,9 @@ SAFE_TYPES = {
     "Audio": "mp3 wav wma m4a ogg flac", "Video": "mp4 avi mkv mov wmv webm 3gp",
 }
 EXT_TYPES = {"." + ext: kind for kind, exts in SAFE_TYPES.items() for ext in exts.split()}
+# Used when the name has no usable extension, as with many scanned documents.
+MIME_EXTS = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png",
+             "image/tiff": ".tif"}
 GOOGLE_TYPES = {"folder": "Folder", "document": "Google Doc", "spreadsheet": "Google Sheet",
                 "presentation": "Google Slides", "shortcut": "Shortcut", "form": "Google Form"}
 OFFICE = "application/vnd.openxmlformats-officedocument."
@@ -157,7 +164,31 @@ def type_text(item):
         kind = mime.rsplit(".", 1)[1]
         return GOOGLE_TYPES.get(kind, "Google " + kind)
     ext = os.path.splitext(item["name"])[1].lower()
+    ext = ext if ext in EXT_TYPES else MIME_EXTS.get(mime, ext)
     return EXT_TYPES.get(ext) or (ext[1:].upper() + " file" if ext else "File")
+
+
+def added_ext(item):
+    """The extension to add to a temp copy so that Windows can open it, or ""."""
+    if os.path.splitext(item["name"])[1].lower() in EXT_TYPES:
+        return ""
+    return MIME_EXTS.get(item["mimeType"], "")
+
+
+# Right-pane columns after Name. Row values are built from this, so they cannot get out of step.
+COLUMNS = ("type", "size", "match", "owner")
+
+
+def row_values(item, match):
+    cells = {"type": type_text(item), "owner": owner_text(item), "match": match,
+             "size": size_text(item["size"]) if "size" in item else ""}
+    return tuple(cells[column] for column in COLUMNS)
+
+
+def lines(entries, limit=15):
+    """Entries for a message box, shortened when there are many."""
+    more = ["... and %d more" % (len(entries) - limit)] if len(entries) > limit else []
+    return "\n".join(entries[:limit] + more)
 
 
 def owner_text(item):
@@ -299,44 +330,50 @@ def copy_across(src, dst, item, email, parent):
             run(src.permissions().delete(fileId=item["id"], permissionId=added))
 
 
-def transfer(src, dst, item, src_email, dst_email, parent):
+def transfer(src, dst, item, src_email, dst_email, parent, keep_old=False):
     """Move by changing owner (consumer accounts)."""
     file_id = item["id"]
     if not item.get("ownedByMe"):
         raise ValueError("Source account does not own: " + item["name"])
     perm = find_permission(src, file_id, dst_email)
     created = perm is None
-    offer = {"role": "writer", "pendingOwner": True}
+    role = None
     if created:
-        offer.update(type="user", emailAddress=dst_email)
-        perm = run(src.permissions().create(fileId=file_id, body=offer, fields="id"))["id"]
+        perm = run(src.permissions().create(
+            fileId=file_id, fields="id",
+            body={"type": "user", "role": "writer", "emailAddress": dst_email}))["id"]
     else:
-        run(src.permissions().update(fileId=file_id, permissionId=perm, body=offer))
+        role = run(src.permissions().get(fileId=file_id, permissionId=perm, fields="role"))["role"]
     try:
+        # Google ignores pendingOwner in create(); only update() records the offer.
+        run(src.permissions().update(fileId=file_id, permissionId=perm,
+                                     body={"role": "writer", "pendingOwner": True}))
         run(dst.permissions().update(fileId=file_id, permissionId=perm,
                                      body={"role": "owner"}, transferOwnership=True))
     except Exception:
-        # Withdraw the pending offer so nothing stays half done.
+        # Withdraw the offer and put access back as it was.
         if created:
             run(src.permissions().delete(fileId=file_id, permissionId=perm))
         else:
             run(src.permissions().update(fileId=file_id, permissionId=perm,
-                                         body={"role": "writer", "pendingOwner": False}))
+                                         body={"role": role, "pendingOwner": False}))
         raise
     try:
         info = run(dst.files().get(fileId=file_id, fields="parents,ownedByMe"))
         if not info.get("ownedByMe"):
             raise IOError("Google did not report the new owner")
-        run(dst.files().update(fileId=file_id, addParents=parent,
-                               removeParents=",".join(info.get("parents", []))))
-        old = find_permission(dst, file_id, src_email)
+        if info.get("parents") != [parent]:  # Items inside a moved folder stay put.
+            run(dst.files().update(
+                fileId=file_id, addParents=parent,
+                removeParents=",".join(p for p in info.get("parents", []) if p != parent)))
+        old = None if keep_old else find_permission(dst, file_id, src_email)
         if old:
             run(dst.permissions().delete(fileId=file_id, permissionId=old))
     except Exception as exc:
         raise IOError("Transfer accepted, but cleanup failed for %s: %s" % (item["name"], exc))
 
 
-class App:
+class App(Mouse):
     def __init__(self, root):
         self.root, self.events, self.jobs, self.pending = root, queue.Queue(), queue.Queue(), 0
         self.tokens = load_tokens()
@@ -347,8 +384,12 @@ class App:
         self.remote, self.remote_text, self.search_id, self.searching = {}, "", 0, 0
         self.search_errors, self.typing = [], None
         shutil.rmtree(OPEN_DIR, ignore_errors=True)
+        self.layout = layout.load(LAYOUT, lambda b: dpapi(b, False))
         root.title("Drive Manager " + VERSION)
-        root.geometry("1200x650")
+        root.geometry(layout.fit(self.layout.get("geometry"), root.winfo_screenwidth(),
+                                 root.winfo_screenheight()) or "1200x650")
+        if self.layout.get("zoomed"):
+            root.state("zoomed")
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.find, self.inside = tk.StringVar(), tk.BooleanVar(value=False)
 
@@ -368,7 +409,7 @@ class App:
               ("Upload", "Download", "New folder", "Rename", "Copy to", "Move to", "Trash")
               ).pack(side="left")
         row = block(root, "Search", "#fff0b3", ())
-        row.pack(anchor="w", padx=4, pady=(2, 6))
+        row.pack(padx=4, pady=(2, 6))  # No fill: stays centered.
         entry = ttk.Entry(row, textvariable=self.find, width=50)
         entry.pack(side="left", padx=2)
         entry.bind("<Return>", lambda e: self.google_search())
@@ -379,12 +420,21 @@ class App:
                        activebackground="#fff0b3",
                        command=self.inside_changed).pack(side="left", padx=8)
         self.status = tk.StringVar(value="Ready")
-        ttk.Label(root, textvariable=self.status).pack(side="bottom", fill="x")
-        box = ttk.Frame(root)
+        foot = ttk.Frame(root)
+        foot.pack(side="bottom", fill="x")
+        self.show_summary = tk.BooleanVar(value=self.layout.get("summary", True))
+        dark = "#1f3a68"  # Stands out, so the switch is noticed.
+        tk.Checkbutton(foot, text="Show summary", variable=self.show_summary, bg=dark,
+                       fg="white", selectcolor=dark, activebackground=dark,
+                       activeforeground="white", padx=8,
+                       command=self.toggle_summary).pack(side="right", padx=4, pady=2)
+        ttk.Label(foot, textvariable=self.status).pack(side="left", fill="x", expand=True)
+        self.squares = {}
+        box = self.summary_box = ttk.Frame(root)
         box.pack(side="bottom", fill="x")
         names = ("Account", "Used", "Total", "Free", "In Trash", "Last sync")
         self.summary = ttk.Treeview(box, columns=names, show="headings",
-                                    selectmode="none", height=1)
+                                    selectmode="browse", height=1)
         for name in names:
             anchor = "w" if name in ("Account", "Last sync") else "e"
             self.summary.heading(name, text=name, anchor=anchor)
@@ -396,51 +446,148 @@ class App:
         split = ttk.PanedWindow(root, orient="horizontal")
         split.pack(fill="both", expand=True)
         left, self.tree = scrolled(split, 280, 300, show="tree", selectmode="browse")
-        right, self.list = scrolled(split, 810, 300, columns=("type", "owner", "size", "match"),
+        right, self.list = scrolled(split, 810, 300, columns=COLUMNS,
                                     selectmode="extended")
         for column, title, width in (("#0", "Name", 300), ("type", "Type", 110),
                                      ("owner", "Owner", 220), ("size", "Size", 90),
                                      ("match", "Match", 90)):
             self.list.heading(column, text=title)
-            self.list.column(column, width=width)
+            # No stretch: widths stay exactly as the user left them.
+            self.list.column(column, width=width, stretch=False)
         split.add(left, weight=1)
         split.add(right, weight=3)
         self.tree.bind("<<TreeviewSelect>>", self.browse)
-        self.tree.bind("<ButtonRelease-1>",  # A click in the tree leaves search results.
-                       lambda e: self.tree.identify_row(e.y) and self.find.set(""))
         self.list.bind("<Double-1>", self.enter)
+        self.split = split
+        self.restore_columns()
+        self.bind_mouse(entry)
+        self.owner_chips = Chips(self.list, "owner", self.owner_style, self.enter)
+        self.account_chips = Chips(self.summary, "Account", self.account_style)
+        if not self.show_summary.get():
+            box.pack_forget()
         self.reload()
+        self.restore_split()
         if self.cache.damaged:
             self.status.set("Local database unreadable. Press Sync all.")
         threading.Thread(target=self.work, daemon=True).start()
         self.poll()
 
+    # ---- saved layout ----
+    def restore_columns(self):
+        widths = self.layout.get("widths", {})
+        for column in ("#0",) + tuple(self.list["columns"]):
+            if isinstance(widths.get(column), int):
+                self.list.column(column, width=widths[column])
+        order = self.layout.get("columns", [])
+        self.columns = list(self.list["columns"])
+        if sorted(order) == sorted(self.columns):
+            self.columns = list(order)
+        if not self.layout.get("owner_last"):  # Once; later drags are kept.
+            self.columns.remove("owner")
+            self.columns.append("owner")
+            self.layout["owner_last"] = True
+
+    def show_columns(self):
+        """The Match column has content only for search results."""
+        searching = bool(self.find.get().strip())
+        shown = [c for c in self.columns if searching or c != "match"]
+        if list(self.list["displaycolumns"]) != shown:
+            self.list.configure(displaycolumns=shown)
+
+    def restore_split(self):
+        """The divider can only be placed once the window has its real size."""
+        position = self.layout.get("split")
+        if isinstance(position, int):
+            self.root.update()
+            self.split.sashpos(0, position)
+
+    def save_layout(self):
+        data = self.layout
+        data["zoomed"] = self.root.state() == "zoomed"
+        if self.root.state() == "normal":
+            data["geometry"] = self.root.geometry()
+        data["split"] = self.split.sashpos(0)
+        data["widths"] = {c: self.list.column(c, "width")
+                          for c in ("#0",) + tuple(self.list["columns"])}
+        data["columns"] = self.columns
+        data["summary"] = self.show_summary.get()
+        try:
+            layout.save(LAYOUT, data, lambda b: dpapi(b, True))
+        except OSError as exc:
+            self.status.set("Layout not saved: %s" % exc)
+
+    def toggle_summary(self):
+        if self.show_summary.get():
+            self.summary_box.pack(side="bottom", fill="x", before=self.split)
+        else:
+            self.summary_box.pack_forget()
+        self.save_layout()
+
+    def ordered(self, pane, node, rows, key):
+        """rows in the order the user dragged them into."""
+        name = pane + ":" + ("|".join(node) if node else "*")
+        return layout.arrange(rows, self.layout.get("order", {}).get(name), key)
+
     # ---- views (local database only, no network) ----
-    def fill_tree(self, tree, nodes):
+    def children(self, acct, folder):
+        if folder == SHARED:
+            return self.cache.orphans(acct, self.cache.info(acct).get("root", ""))
+        return self.cache.children(acct, folder)
+
+    def fill_tree(self, tree, nodes, shared=True):
         nodes.clear()
         nodes[tree.insert("", "end", text="All accounts", open=True)] = None
 
         def add(parent, acct, folder):
-            for item in self.cache.children(acct, folder):
-                if item["mimeType"] == FOLDER:
-                    iid = tree.insert(parent, "end", text=item["name"])
-                    nodes[iid] = (acct, item["id"])
-                    add(iid, acct, item["id"])
+            folders = [i for i in self.children(acct, folder) if i["mimeType"] == FOLDER]
+            for item in self.ordered("tree", (acct, folder), folders,
+                                     lambda i: acct + "|" + i["id"]):
+                iid = tree.insert(parent, "end", text=item["name"])
+                nodes[iid] = (acct, item["id"])
+                add(iid, acct, item["id"])
 
-        for acct in sorted(self.tokens):
+        for acct in self.accounts():
             root_id = self.cache.info(acct).get("root", "")
-            iid = tree.insert(next(iter(nodes)), "end", text=acct, open=True)
+            iid = tree.insert(next(iter(nodes)), "end", text=acct, open=True,
+                              image=self.square(acct))
             nodes[iid] = (acct, root_id)
             add(iid, acct, root_id)
+            if shared and self.cache.orphans(acct, root_id):  # Never a destination.
+                branch = tree.insert(iid, "end", text="Shared with me")
+                nodes[branch] = (acct, SHARED)
+                add(branch, acct, SHARED)
 
         # Widen the name column to the longest entry so it can be scrolled sideways.
         measure, widest, stack = font.nametofont("TkDefaultFont").measure, 0, [("", 0)]
         while stack:
             parent, depth = stack.pop()
             for iid in tree.get_children(parent):
-                widest = max(widest, depth * 20 + measure(tree.item(iid, "text")) + 40)
+                widest = max(widest, depth * 20 + measure(tree.item(iid, "text")) + 56)
                 stack.append((iid, depth + 1))
         tree.column("#0", width=widest, minwidth=widest)
+
+    def color(self, email):
+        return color_of(self.layout.setdefault("colors", {}), email)
+
+    def square(self, email):
+        """The account's color as a small picture for the left pane."""
+        color = self.color(email)
+        if color not in self.squares:
+            image = tk.PhotoImage(master=self.root, width=12, height=12)
+            image.put("#606060", to=(0, 0, 12, 12))
+            image.put(color, to=(1, 1, 11, 11))
+            self.squares[color] = image
+        return self.squares[color]
+
+    def owner_style(self, iid):
+        owner = owner_text(self.rows[iid][1]) if iid in self.rows else ""
+        return (owner, self.color(owner)) if owner else None
+
+    def account_style(self, iid):
+        return None if iid == "*" else (iid, self.color(iid))
+
+    def accounts(self):
+        return self.ordered("tree", None, sorted(self.tokens), str)
 
     def reload(self):
         current, top = self.current(), self.tree.yview()[0]
@@ -457,17 +604,20 @@ class App:
         self.tree.yview_moveto(top)  # Keep the scroll position across refreshes.
         self.summary.delete(*self.summary.get_children())
         sums = [0, 0, 0, 0]
-        for acct in sorted(self.tokens):
+        for acct in self.accounts():
             info = self.cache.info(acct)
             quota = info.get("quota", {})
             used, limit = int(quota.get("usage", 0)), int(quota.get("limit", 0))
             values = [used, limit, max(limit - used, 0),
                       int(quota.get("usageInDriveTrash", 0))]
             sums = [a + b for a, b in zip(sums, values)]
-            self.summary.insert("", "end", values=[acct] + [size_text(v) for v in values] +
-                                [info.get("synced", "never")])
-        self.summary.insert("", "end", values=["All accounts"] + [size_text(v) for v in sums])
+            self.summary.insert("", "end", iid=acct, values=[acct] +
+                                [size_text(v) for v in values] + [info.get("synced", "never")])
+        self.summary.insert("", "end", iid="*",
+                            values=["All accounts"] + [size_text(v) for v in sums])
         self.summary.configure(height=min(len(self.tokens) + 1, 6))
+        self.account_chips.later()
+        self.mark_summary()
         self.show()
 
     def walk(self, parent):
@@ -481,6 +631,7 @@ class App:
 
     def browse(self, _event):
         node = self.current()
+        self.mark_summary()
         if node != self.node:  # reload() re-selects the same node; keep the search then.
             self.node = node
             self.find.set("")
@@ -505,7 +656,7 @@ class App:
             places = [node] if node else [(a, self.cache.info(a).get("root", ""))
                                           for a in sorted(self.tokens)]
             found = unique((a, i) for a, folder in places
-                           for i in self.cache.children(a, folder))
+                           for i in self.children(a, folder))
         def match(item):
             if not text:
                 return ""
@@ -513,21 +664,23 @@ class App:
 
         found.sort(key=lambda row: (match(row[1]) == "Inside file",
                                     row[1]["mimeType"] != FOLDER, row[1]["name"].lower()))
+        if not text:  # A hand-made order applies to folder views, not search results.
+            found = self.ordered("list", node, found, lambda r: r[0] + "|" + r[1]["id"])
         keep = {(self.rows[i][0], self.rows[i][1]["id"]) for i in self.list.selection()
                 if i in self.rows}
         self.list.delete(*self.list.get_children())
         self.rows, selected = {}, []
         for acct, item in found:
             name = ("[+] " if item["mimeType"] == FOLDER else "") + item["name"]
-            size = size_text(item["size"]) if "size" in item else ""
             iid = self.list.insert("", "end", text=name,
-                                   values=(type_text(item), owner_text(item),
-                                           size, match(item)))
+                                   values=row_values(item, match(item)))
             self.rows[iid] = (acct, item)
             if (acct, item["id"]) in keep:
                 selected.append(iid)
         if selected:
             self.list.selection_set(selected)
+        self.show_columns()
+        self.owner_chips.later()
 
     def lane(self, key, task):
         """Run task on a background thread kept for this key, so connections are reused."""
@@ -597,9 +750,10 @@ class App:
 
     def enter(self, event):
         row = self.rows.get(self.list.identify_row(event.y))
-        if not row:
-            return
-        acct, item = row
+        if row:
+            self.open_row(*row)
+
+    def open_row(self, acct, item):
         if item["mimeType"] != FOLDER:
             return self.open_file(acct, item)
         for iid, node in self.nodes.items():
@@ -616,7 +770,8 @@ class App:
         if copy and copy[0] == stamp(item) and os.path.exists(copy[1]) \
                 and os.path.getmtime(copy[1]) == copy[2]:
             return self.launch(copy[1])
-        ext = EXPORTS.get(item["mimeType"], (None, os.path.splitext(item["name"])[1]))[1]
+        ext = EXPORTS.get(item["mimeType"], (None, added_ext(item) or
+                                             os.path.splitext(item["name"])[1]))[1]
         if ext.rstrip(". ").lower() not in EXT_TYPES:
             return messagebox.showinfo("Open", "This type does not open here. Use Download.")
         if key not in self.opening:
@@ -634,7 +789,9 @@ class App:
                 "|".join(key).encode("utf-8")).hexdigest()[:16])
             os.makedirs(folder, exist_ok=True)
             stem, ext = os.path.splitext(now["name"])
-            short = stem[:100] + ext[:10]  # Stay under the Windows path limit.
+            extra = added_ext(now)
+            # Stay under the Windows path limit.
+            short = now["name"][:100] + extra if extra else stem[:100] + ext[:10]
             path = download(svc, dict(now, name=short), folder, self.report)
             result = (key, item, now, path, None)
         except Exception as exc:
@@ -673,7 +830,7 @@ class App:
         window.geometry("420x450")
         frame, tree = scrolled(window, 400, 400, show="tree",
                                selectmode="extended" if many else "browse")
-        self.fill_tree(tree, nodes)
+        self.fill_tree(tree, nodes, shared=False)
 
         def accept():
             result.extend(nodes[i] for i in tree.selection() if nodes[i])
@@ -686,7 +843,7 @@ class App:
         return result
 
     # ---- job queue ----
-    def submit(self, label, steps):
+    def submit(self, label, steps, done=None):
         """Run (name, function) steps in order, one job at a time."""
         def job():
             errors = []
@@ -700,7 +857,7 @@ class App:
                 self.cache.save()
             except Exception as exc:
                 errors.append("Saving local database: %s" % exc)
-            self.events.put((self.finished, (label, len(steps), errors)))
+            self.events.put((self.finished, (label, len(steps), errors, done)))
 
         self.pending += 1
         self.jobs.put(job)
@@ -710,13 +867,15 @@ class App:
             self.jobs.get()()
 
     def finished(self, outcome):
-        label, count, errors = outcome
+        label, count, errors, done = outcome
         self.pending -= 1
         self.status.set("%s: %d done, %d failed" % (label, count - len(errors), len(errors)))
         self.reload()
         if self.remote_text:
             self.google_search()
-        if label in ("Sync", "Add account"):
+        if done:
+            done(errors)
+        elif label in ("Sync", "Add account"):
             text = "%s finished.\n%d account(s) synced, %d failed." % (
                 label, count - len(errors), len(errors))
             show = messagebox.showwarning if errors else messagebox.showinfo
@@ -737,6 +896,7 @@ class App:
         if self.pending:
             messagebox.showinfo("Busy", "Wait for the current tasks to finish.")
         else:
+            self.save_layout()
             shutil.rmtree(OPEN_DIR, ignore_errors=True)
             self.root.destroy()
 
@@ -802,9 +962,11 @@ class App:
     def sync_all(self):
         self.sync_accounts(sorted(self.tokens))
 
-    def upload(self):
+    def upload(self, targets=None):
         paths = filedialog.askopenfilenames()
-        targets = self.pick("Upload to (Ctrl+click for several)", many=True) if paths else []
+        if not paths:
+            return
+        targets = targets or self.pick("Upload to (Ctrl+click for several)", many=True)
         steps = []
         for acct, parent in targets:
             for path in paths:
@@ -816,8 +978,8 @@ class App:
         if steps:
             self.submit("Upload", steps)
 
-    def download(self):
-        rows = self.selected()
+    def download(self, rows=None):
+        rows = rows or self.selected()
         folder = filedialog.askdirectory() if rows else ""
         if not folder:
             return
@@ -840,9 +1002,9 @@ class App:
             return messagebox.showerror("Download", str(exc))
         self.submit("Download", steps)
 
-    def new_folder(self):
-        node = self.current()
-        if not node:
+    def new_folder(self, node=None):
+        node = node or self.current()
+        if not node or node[1] == SHARED:
             return messagebox.showinfo("New folder", "Select an account or folder in the tree.")
         name = simpledialog.askstring("New folder", "Name:", parent=self.root)
         if name:
@@ -852,8 +1014,8 @@ class App:
                     body=body, fields=FIELDS)))
             self.submit("New folder", [(name, step)])
 
-    def rename(self):
-        rows = self.selected()
+    def rename(self, rows=None):
+        rows = rows or self.selected()
         if len(rows) != 1:
             return
         acct, item = rows[0]
@@ -867,22 +1029,117 @@ class App:
                     fileId=item["id"], body={"name": name}, fields=FIELDS)))
             self.submit("Rename", [(item["name"], step)])
 
-    def transfer_to(self, label, move):
-        rows = self.selected()
+    def transfer_to(self, label, move, rows=None):
+        rows = rows or self.selected()
         targets = self.pick(label) if rows else []
         if not targets:
             return
         dst_acct, parent = targets[0]
+        if move:
+            return self.move_into(rows, targets[0])
         if not messagebox.askyesno(label, "%s %d item(s) to %s?" % (label, len(rows), dst_acct)):
             return
         steps = [(item["name"], lambda a=acct, i=item: self.place(a, i, dst_acct, parent, move))
                  for acct, item in rows]
         self.submit(label, steps)
 
+    def move_rows(self, rows, dst_acct, parent):
+        """Confirm, move, then report what went where."""
+        target = "%s: %s" % (dst_acct, self.cache.location(dst_acct, parent))
+        if any(a != dst_acct and i["mimeType"] == FOLDER for a, i in rows):
+            if len(rows) > 1:
+                return messagebox.showinfo(
+                    "Move", "Move one folder at a time to another account, with nothing else.")
+            return self.check_folder(rows[0], dst_acct, parent, target)
+        entries, steps, moved = [], [], []
+        for acct, item in rows:
+            source = self.cache.location(acct, (item.get("parents") or [None])[0])
+            entry = "%s\n      from %s: %s" % (item["name"], acct, source)
+            entries.append(entry)
+
+            def step(acct=acct, item=item, entry=entry):
+                self.place(acct, item, dst_acct, parent, True)
+                moved.append(entry)
+            steps.append((item["name"], step))
+        text = "Move %d item(s) to\n%s\n\n%s" % (len(rows), target, lines(entries))
+        if any(acct != dst_acct for acct, _ in rows):
+            text += "\n\nOwnership of items from other accounts passes to %s." % dst_acct
+        if not messagebox.askyesno("Move", text):
+            return
+
+        def done(errors):
+            report = "Moved %d of %d item(s) to\n%s" % (len(moved), len(rows), target)
+            if moved:
+                report += "\n\n" + lines(moved)
+            if errors:
+                report += "\n\nFailed:\n" + lines(errors)
+            (messagebox.showwarning if errors else messagebox.showinfo)("Move", report)
+
+        self.submit("Move", steps, done)
+
+    def check_folder(self, row, dst_acct, parent, target):
+        """Read the folder live before anything changes, then ask."""
+        acct, item = row
+        plan = {}
+
+        def check():
+            src = self.svc(acct)
+            root = run(src.files().get(fileId=item["id"], fields=folders.FIELDS))
+            plan["items"] = folders.walk(src, item["id"], run, FOLDER)
+            plan["quota"] = run(self.svc(dst_acct).about().get(
+                fields="storageQuota"))["storageQuota"]
+            plan["root"] = root
+
+        def done(errors):
+            if errors:
+                return messagebox.showerror("Move", lines(errors))
+            self.confirm_folder(acct, plan, dst_acct, parent, target)
+
+        self.submit("Check folder", [(item["name"], check)], done)
+
+    def confirm_folder(self, acct, plan, dst_acct, parent, target):
+        root, items = plan["root"], plan["items"]
+        everything = [root] + items
+        others = folders.strangers(everything, self.tokens)
+        if others:
+            return messagebox.showwarning(
+                "Move", "Nothing was changed. These are owned by accounts that are not "
+                "connected, so ownership cannot be transferred:\n\n" + lines(others))
+        size = sum(int(i.get("quotaBytesUsed", 0)) for i in everything
+                   if folders.owner_of(i).lower() != dst_acct.lower())
+        quota = plan["quota"]
+        if "limit" in quota and size > int(quota["limit"]) - int(quota["usage"]):
+            return messagebox.showwarning(
+                "Move", "Nothing was changed. %s has too little free space for %s."
+                % (dst_acct, size_text(size)))
+        source = self.cache.location(acct, (root.get("parents") or [None])[0])
+        summary = "%s\n      from %s: %s\nto %s\n\n%d item(s) inside, %s in total." % (
+            root["name"], acct, source, target, len(items), size_text(size))
+        if not messagebox.askyesno(
+                "Move folder", summary + "\n\n%s becomes owner of the folder and everything "
+                "in it. Old owners lose access. There is no automatic undo." % dst_acct):
+            return
+        steps = folders.steps(self.svc, root, items, dst_acct, parent, self.tokens,
+                              transfer, find_permission, run)
+        involved = {dst_acct.lower(), acct.lower()} | {folders.owner_of(i).lower()
+                                                       for i in everything}
+        for name in [a for a in self.tokens if a.lower() in involved]:
+            steps.append(("Sync " + name, lambda a=name: sync(
+                self.cache, a, self.svc(a), full=True)))
+
+        def done(errors):
+            if errors:
+                messagebox.showwarning("Move folder", "Not completed.\n\n" + summary +
+                                       "\n\nFailed:\n" + lines(errors))
+            else:
+                messagebox.showinfo("Move folder", "Moved.\n\n" + summary)
+
+        self.submit("Move folder", steps, done)
+
     def place(self, acct, item, dst_acct, parent, move):
         folder = item["mimeType"] == FOLDER
         if folder and not (move and acct == dst_acct):
-            raise ValueError("Folders can only be moved inside one account in this version.")
+            raise ValueError("A folder cannot be copied yet.")
         src, dst = self.svc(acct), self.svc(dst_acct)
         now = self.fresh(src, item)
         if acct != dst_acct and not move:
@@ -909,8 +1166,8 @@ class App:
     def move_to(self):
         self.transfer_to("Move", True)
 
-    def trash(self):
-        rows = self.selected()
+    def trash(self, rows=None):
+        rows = rows or self.selected()
         if not rows or not messagebox.askyesno("Trash", "Trash %d item(s)?" % len(rows)):
             return
         steps = []

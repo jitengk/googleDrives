@@ -5,6 +5,8 @@ import sqlite3
 import threading
 import zlib
 
+FOLDER = "application/vnd.google-apps.folder"
+
 
 class Cache:
     def __init__(self, path, encrypt, decrypt):
@@ -43,6 +45,23 @@ class Cache:
             data = dict(self.info(acct), **values)
             self._query("REPLACE INTO accounts VALUES(?,?)", (acct, json.dumps(data)))
 
+    def get(self, acct, file_id):
+        rows = self._query("SELECT data FROM files WHERE acct=? AND id=?", (acct, file_id))
+        return json.loads(rows[0][0]) if rows else None
+
+    def location(self, acct, folder):
+        """Readable location of a folder ID, such as "My Drive/Bills/2026"."""
+        root, names, seen = self.info(acct).get("root"), [], set()
+        while folder and folder != root and folder not in seen:
+            seen.add(folder)
+            item = self.get(acct, folder)
+            if not item:
+                break
+            names.append(item["name"])
+            folder = (item.get("parents") or [None])[0]
+        names.append("My Drive" if folder == root else "Shared with me")
+        return "/".join(reversed(names))
+
     def put(self, acct, item):
         parent = (item.get("parents") or [""])[0]
         self._query("REPLACE INTO files VALUES(?,?,?,?,?)",
@@ -63,6 +82,13 @@ class Cache:
     def children(self, acct, parent):
         rows = self._query("SELECT data FROM files WHERE acct=? AND parent=? "
                            "ORDER BY name COLLATE NOCASE", (acct, parent))
+        return [json.loads(r[0]) for r in rows]
+
+    def orphans(self, acct, root):
+        """Items that cannot be reached from My Drive, mostly ones shared with this account."""
+        rows = self._query("SELECT data FROM files WHERE acct=? AND parent<>? AND parent NOT IN "
+                           "(SELECT id FROM files WHERE acct=?) ORDER BY name COLLATE NOCASE",
+                           (acct, root, acct))
         return [json.loads(r[0]) for r in rows]
 
     def search(self, text):

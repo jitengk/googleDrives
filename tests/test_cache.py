@@ -29,6 +29,25 @@ class CacheTest(unittest.TestCase):
             cache.delete("a", "1")
             self.assertEqual(cache.search(""), [])
 
+    def test_orphans(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Cache(os.path.join(folder, "c.db"), flip, flip)
+            for number, parents in (("1", ["root"]), ("2", ["1"]), ("3", ["gone"]), ("4", [])):
+                cache.put("a", {"id": number, "name": number, "parents": parents})
+            self.assertEqual([i["id"] for i in cache.orphans("a", "root")], ["3", "4"])
+
+    def test_location(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Cache(os.path.join(folder, "c.db"), flip, flip)
+            cache.set_info("a", root="r")
+            cache.put("a", {"id": "1", "name": "Bills", "parents": ["r"]})
+            cache.put("a", {"id": "2", "name": "2026", "parents": ["1"]})
+            cache.put("a", {"id": "3", "name": "Theirs"})
+            self.assertEqual(cache.location("a", "2"), "My Drive/Bills/2026")
+            self.assertEqual(cache.location("a", "r"), "My Drive")
+            self.assertEqual(cache.location("a", "3"), "Shared with me/Theirs")
+            self.assertEqual(cache.location("a", None), "Shared with me")
+
 
 if __name__ == "__main__":
     unittest.main()
