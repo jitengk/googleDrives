@@ -10,6 +10,7 @@ It also reads your account email address and storage usage.
 ## Where data is kept
 Sign-in tokens and the file list are stored encrypted on your own PC, in %APPDATA%\GDriveApp.
 Downloaded files are saved in the folder you choose.
+Files you open are copied unencrypted to your Windows temp folder and removed when the app closes or next starts.
 
 ## Sharing
 The app has no server of its own. It talks to Google to do its work.

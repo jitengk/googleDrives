@@ -24,6 +24,8 @@ class CacheTest(unittest.TestCase):
             cache = Cache(path, flip, flip)
             self.assertEqual(cache.info("a"), {"root": "r"})
             self.assertEqual(len(cache.search("_")), 1)
+            self.assertEqual(len(cache.search("ld chi")), 1)
+            self.assertEqual(cache.search("child zzz"), [])
             cache.delete("a", "1")
             self.assertEqual(cache.search(""), [])
 

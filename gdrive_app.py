@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import queue
+import shutil
+import tempfile
 import threading
 import time
 import tkinter as tk
 from ctypes import wintypes
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -17,17 +19,29 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 from cache import Cache
 
-VERSION = "0.2"
+VERSION = "0.6"
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 APP_DIR = os.path.join(os.environ["APPDATA"], "GDriveApp")
 TOKENS = os.path.join(APP_DIR, "tokens.bin")
 CACHE = os.path.join(APP_DIR, "cache.db")
-FIELDS = "id,name,mimeType,size,parents,ownedByMe,md5Checksum,trashed"
+FIELDS = ("id,name,mimeType,size,parents,ownedByMe,md5Checksum,trashed,"
+          "modifiedTime,owners(emailAddress)")
 SECRET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client_secret.json")
 FOLDER = "application/vnd.google-apps.folder"
 CHUNK = 5 * 1024 * 1024
 RETRIES = 5
+OPEN_DIR = os.path.join(tempfile.gettempdir(), "GDriveApp_open")
+# Only these open on double-click. Programs, scripts, HTML and macro files never do.
+SAFE_TYPES = {
+    "Text": "txt log md csv", "PDF": "pdf", "Word": "doc docx rtf odt",
+    "Excel": "xls xlsx ods", "PowerPoint": "ppt pptx odp",
+    "Image": "jpg jpeg png gif bmp tif tiff webp heic",
+    "Audio": "mp3 wav wma m4a ogg flac", "Video": "mp4 avi mkv mov wmv webm 3gp",
+}
+EXT_TYPES = {"." + ext: kind for kind, exts in SAFE_TYPES.items() for ext in exts.split()}
+GOOGLE_TYPES = {"folder": "Folder", "document": "Google Doc", "spreadsheet": "Google Sheet",
+                "presentation": "Google Slides", "shortcut": "Shortcut", "form": "Google Form"}
 OFFICE = "application/vnd.openxmlformats-officedocument."
 EXPORTS = {
     "application/vnd.google-apps.document": (OFFICE + "wordprocessingml.document", ".docx"),
@@ -91,7 +105,8 @@ def size_text(value):
 
 def sync(cache, acct, svc, full=False):
     """Full read the first time, afterwards only changes since the last sync."""
-    token = None if full else cache.info(acct).get("page")
+    info = cache.info(acct)
+    token = None if full or info.get("fields") != FIELDS else info.get("page")
     if token is None:
         token = run(svc.changes().getStartPageToken())["startPageToken"]
         root_id = run(svc.files().get(fileId="root", fields="id"))["id"]
@@ -107,7 +122,7 @@ def sync(cache, acct, svc, full=False):
             cache.clear(acct)
             for item in items:
                 cache.put(acct, item)
-            cache.set_info(acct, root=root_id, page=token)
+            cache.set_info(acct, root=root_id, page=token, fields=FIELDS)
     else:
         while True:
             res = run(svc.changes().list(
@@ -134,6 +149,62 @@ def file_md5(path):
         for block in iter(lambda: f.read(CHUNK), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def type_text(item):
+    mime = item["mimeType"]
+    if mime.startswith("application/vnd.google-apps."):
+        kind = mime.rsplit(".", 1)[1]
+        return GOOGLE_TYPES.get(kind, "Google " + kind)
+    ext = os.path.splitext(item["name"])[1].lower()
+    return EXT_TYPES.get(ext) or (ext[1:].upper() + " file" if ext else "File")
+
+
+def owner_text(item):
+    return (item.get("owners") or [{}])[0].get("emailAddress", "")
+
+
+def stamp(item):
+    """Changes whenever the content changes."""
+    return item.get("md5Checksum") or item.get("modifiedTime")
+
+
+def name_matches(name, text):
+    name = name.lower()
+    return all(word in name for word in text.lower().split())
+
+
+def search_query(text, inside=False):
+    terms = [w.replace("\\", "\\\\").replace("'", "\\'") for w in text.split()]
+    if inside:
+        clauses = ["(name contains '%s' or fullText contains '%s')" % (t, t) for t in terms]
+    else:
+        clauses = ["name contains '%s'" % t for t in terms]
+    return " and ".join(clauses + ["trashed=false"])
+
+
+def unique(rows):
+    """One row per file ID, from the owner's account when it is connected."""
+    best = {}
+    for acct, item in sorted(rows, key=lambda r: (not r[1].get("ownedByMe"), r[0])):
+        best.setdefault(item["id"], (acct, item))
+    return list(best.values())
+
+
+def scrolled(parent, width, height, **options):
+    """A Treeview with scrollbars. Returns (frame, tree)."""
+    frame = ttk.Frame(parent, width=width, height=height)
+    frame.grid_propagate(False)  # Wide columns scroll; they must not widen the pane.
+    tree = ttk.Treeview(frame, **options)
+    down = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    across = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+    tree.configure(yscrollcommand=down.set, xscrollcommand=across.set)
+    tree.grid(row=0, column=0, sticky="nsew")
+    down.grid(row=0, column=1, sticky="ns")
+    across.grid(row=1, column=0, sticky="ew")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    return frame, tree
 
 
 def local_path(folder, name):
@@ -166,7 +237,7 @@ def download(svc, item, folder, report):
     try:
         with open(part, "wb") as f:
             loader = MediaIoBaseDownload(f, request, chunksize=CHUNK)
-            done = False
+            done = item.get("size") == "0"  # A range request on an empty file fails.
             while not done:
                 status, done = loader.next_chunk(num_retries=RETRIES)
                 if status:
@@ -177,6 +248,7 @@ def download(svc, item, folder, report):
     finally:
         if os.path.exists(part):
             os.remove(part)
+    return path
 
 
 def upload(svc, path, parent, report):
@@ -269,35 +341,73 @@ class App:
         self.root, self.events, self.jobs, self.pending = root, queue.Queue(), queue.Queue(), 0
         self.tokens = load_tokens()
         self.cache = Cache(CACHE, lambda b: dpapi(b, True), lambda b: dpapi(b, False))
-        self.nodes, self.rows = {}, {}
+        self.nodes, self.rows, self.node = {}, {}, None
+        self.local, self.lanes = threading.local(), {}
+        self.opened, self.opening = {}, set()
+        self.remote, self.remote_text, self.search_id, self.searching = {}, "", 0, 0
+        self.search_errors, self.typing = [], None
+        shutil.rmtree(OPEN_DIR, ignore_errors=True)
         root.title("Drive Manager " + VERSION)
-        root.geometry("1100x650")
+        root.geometry("1200x650")
         root.protocol("WM_DELETE_WINDOW", self.close)
-        bars = [ttk.Frame(root, padding=2), ttk.Frame(root, padding=2)]
-        for bar, names in zip(bars, (("Add account", "Remove account", "Sync selected", "Sync all"),
-                                     ("Upload", "Download", "New folder", "Rename", "Copy to",
-                                      "Move to", "Trash"))):
-            bar.pack(fill="x")
+        self.find, self.inside = tk.StringVar(), tk.BooleanVar(value=False)
+
+        def block(parent, title, color, names):
+            frame = tk.LabelFrame(parent, text=title, bg=color, padx=4, pady=4)
             for name in names:
                 command = getattr(self, name.lower().replace(" ", "_"))
-                ttk.Button(bar, text=name, command=command).pack(side="left", padx=2)
-        self.find = tk.StringVar()
-        entry = ttk.Entry(bars[0], textvariable=self.find, width=25)
-        entry.pack(side="right")
-        entry.bind("<Return>", lambda e: self.show())
-        ttk.Label(bars[0], text="Search (Enter)").pack(side="right")
-        self.space, self.status = tk.StringVar(), tk.StringVar(value="Ready")
+                tk.Button(frame, text=name, command=command).pack(side="left", padx=1)
+            return frame
+
+        top = ttk.Frame(root, padding=(4, 2))
+        top.pack()  # No fill: the two blocks stay centered.
+        block(top, "Accounts", "#cfe2ff",
+              ("Add account", "Remove account", "Sync selected", "Sync all")
+              ).pack(side="left", padx=(0, 8))
+        block(top, "Files", "#d1f0d1",
+              ("Upload", "Download", "New folder", "Rename", "Copy to", "Move to", "Trash")
+              ).pack(side="left")
+        row = block(root, "Search", "#fff0b3", ())
+        row.pack(anchor="w", padx=4, pady=(2, 6))
+        entry = ttk.Entry(row, textvariable=self.find, width=50)
+        entry.pack(side="left", padx=2)
+        entry.bind("<Return>", lambda e: self.google_search())
+        self.find.trace_add("write", self.typed)
+        tk.Button(row, text="Search", command=self.google_search).pack(side="left", padx=2)
+        tk.Button(row, text="Clear", command=lambda: self.find.set("")).pack(side="left", padx=2)
+        tk.Checkbutton(row, text="Search inside files", variable=self.inside, bg="#fff0b3",
+                       activebackground="#fff0b3",
+                       command=self.inside_changed).pack(side="left", padx=8)
+        self.status = tk.StringVar(value="Ready")
         ttk.Label(root, textvariable=self.status).pack(side="bottom", fill="x")
-        ttk.Label(root, textvariable=self.space).pack(side="bottom", fill="x")
+        box = ttk.Frame(root)
+        box.pack(side="bottom", fill="x")
+        names = ("Account", "Used", "Total", "Free", "In Trash", "Last sync")
+        self.summary = ttk.Treeview(box, columns=names, show="headings",
+                                    selectmode="none", height=1)
+        for name in names:
+            anchor = "w" if name in ("Account", "Last sync") else "e"
+            self.summary.heading(name, text=name, anchor=anchor)
+            self.summary.column(name, anchor=anchor, width=240 if name == "Account" else 110)
+        bar = ttk.Scrollbar(box, orient="vertical", command=self.summary.yview)
+        self.summary.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.summary.pack(side="left", fill="x", expand=True)
         split = ttk.PanedWindow(root, orient="horizontal")
         split.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(split, show="tree", selectmode="browse")
-        self.list = ttk.Treeview(split, columns=("account", "size"), selectmode="extended")
-        for column, title in (("#0", "Name"), ("account", "Account"), ("size", "Size")):
+        left, self.tree = scrolled(split, 280, 300, show="tree", selectmode="browse")
+        right, self.list = scrolled(split, 810, 300, columns=("type", "owner", "size", "match"),
+                                    selectmode="extended")
+        for column, title, width in (("#0", "Name", 300), ("type", "Type", 110),
+                                     ("owner", "Owner", 220), ("size", "Size", 90),
+                                     ("match", "Match", 90)):
             self.list.heading(column, text=title)
-        split.add(self.tree, weight=1)
-        split.add(self.list, weight=3)
+            self.list.column(column, width=width)
+        split.add(left, weight=1)
+        split.add(right, weight=3)
         self.tree.bind("<<TreeviewSelect>>", self.browse)
+        self.tree.bind("<ButtonRelease-1>",  # A click in the tree leaves search results.
+                       lambda e: self.tree.identify_row(e.y) and self.find.set(""))
         self.list.bind("<Double-1>", self.enter)
         self.reload()
         if self.cache.damaged:
@@ -323,8 +433,17 @@ class App:
             nodes[iid] = (acct, root_id)
             add(iid, acct, root_id)
 
+        # Widen the name column to the longest entry so it can be scrolled sideways.
+        measure, widest, stack = font.nametofont("TkDefaultFont").measure, 0, [("", 0)]
+        while stack:
+            parent, depth = stack.pop()
+            for iid in tree.get_children(parent):
+                widest = max(widest, depth * 20 + measure(tree.item(iid, "text")) + 40)
+                stack.append((iid, depth + 1))
+        tree.column("#0", width=widest, minwidth=widest)
+
     def reload(self):
-        current = self.current()
+        current, top = self.current(), self.tree.yview()[0]
         opened = {self.nodes.get(i) for i in self.walk("") if self.tree.item(i, "open")}
         self.tree.delete(*self.tree.get_children())
         self.fill_tree(self.tree, self.nodes)
@@ -334,17 +453,21 @@ class App:
             if node == current:
                 self.tree.selection_set(iid)
                 self.tree.see(iid)
-        lines, total, free = [], 0, 0
+        self.tree.update_idletasks()
+        self.tree.yview_moveto(top)  # Keep the scroll position across refreshes.
+        self.summary.delete(*self.summary.get_children())
+        sums = [0, 0, 0, 0]
         for acct in sorted(self.tokens):
             info = self.cache.info(acct)
             quota = info.get("quota", {})
             used, limit = int(quota.get("usage", 0)), int(quota.get("limit", 0))
-            total, free = total + limit, free + max(limit - used, 0)
-            lines.append("%s: %s used of %s, %s free, %s in Trash, synced %s" % (
-                acct, size_text(used), size_text(limit), size_text(max(limit - used, 0)),
-                size_text(quota.get("usageInDriveTrash", 0)), info.get("synced", "never")))
-        lines.append("All accounts: %s free of %s" % (size_text(free), size_text(total)))
-        self.space.set("\n".join(lines))
+            values = [used, limit, max(limit - used, 0),
+                      int(quota.get("usageInDriveTrash", 0))]
+            sums = [a + b for a, b in zip(sums, values)]
+            self.summary.insert("", "end", values=[acct] + [size_text(v) for v in values] +
+                                [info.get("synced", "never")])
+        self.summary.insert("", "end", values=["All accounts"] + [size_text(v) for v in sums])
+        self.summary.configure(height=min(len(self.tokens) + 1, 6))
         self.show()
 
     def walk(self, parent):
@@ -357,32 +480,185 @@ class App:
         return self.nodes.get(chosen[0]) if chosen else None
 
     def browse(self, _event):
-        self.find.set("")
-        self.show()
+        node = self.current()
+        if node != self.node:  # reload() re-selects the same node; keep the search then.
+            self.node = node
+            self.find.set("")
+            self.show()
+
+    def typed(self, *_):
+        """Local name matches while typing. Enter also asks Google."""
+        if self.typing:
+            self.root.after_cancel(self.typing)
+        self.typing = self.root.after(150, self.show)
 
     def show(self):
         node, text = self.current(), self.find.get().strip()
+        if text != self.remote_text:  # Drop Google results of an older search.
+            self.remote, self.remote_text, self.searching = {}, "", 0
+            self.search_id += 1
         if text:
-            found = self.cache.search(text)
+            merged = dict(self.remote)
+            merged.update({(a, i["id"]): i for a, i in self.cache.search(text)})
+            found = unique((key[0], item) for key, item in merged.items())
         else:
             places = [node] if node else [(a, self.cache.info(a).get("root", ""))
                                           for a in sorted(self.tokens)]
-            found = [(a, i) for a, folder in places for i in self.cache.children(a, folder)]
-        found.sort(key=lambda row: row[1]["mimeType"] != FOLDER)
+            found = unique((a, i) for a, folder in places
+                           for i in self.cache.children(a, folder))
+        def match(item):
+            if not text:
+                return ""
+            return "Name" if name_matches(item["name"], text) else "Inside file"
+
+        found.sort(key=lambda row: (match(row[1]) == "Inside file",
+                                    row[1]["mimeType"] != FOLDER, row[1]["name"].lower()))
+        keep = {(self.rows[i][0], self.rows[i][1]["id"]) for i in self.list.selection()
+                if i in self.rows}
         self.list.delete(*self.list.get_children())
-        self.rows = {}
+        self.rows, selected = {}, []
         for acct, item in found:
             name = ("[+] " if item["mimeType"] == FOLDER else "") + item["name"]
             size = size_text(item["size"]) if "size" in item else ""
-            self.rows[self.list.insert("", "end", text=name, values=(acct, size))] = (acct, item)
+            iid = self.list.insert("", "end", text=name,
+                                   values=(type_text(item), owner_text(item),
+                                           size, match(item)))
+            self.rows[iid] = (acct, item)
+            if (acct, item["id"]) in keep:
+                selected.append(iid)
+        if selected:
+            self.list.selection_set(selected)
 
-    def enter(self, _event):
-        row = self.rows.get(self.list.focus())
-        if row and row[1]["mimeType"] == FOLDER:
-            for iid, node in self.nodes.items():
-                if node == (row[0], row[1]["id"]):
-                    self.tree.see(iid)
-                    self.tree.selection_set(iid)
+    def lane(self, key, task):
+        """Run task on a background thread kept for this key, so connections are reused."""
+        if key not in self.lanes:
+            tasks = self.lanes[key] = queue.Queue()
+
+            def loop():
+                while True:
+                    tasks.get()()
+
+            threading.Thread(target=loop, daemon=True).start()
+        self.lanes[key].put(task)
+
+    def inside_changed(self):
+        if self.remote_text:  # Repeat the Google search with the new setting.
+            self.google_search()
+
+    def google_search(self):
+        text = self.find.get().strip()
+        self.search_id += 1
+        self.remote, self.remote_text = {}, text
+        self.search_errors, self.searching = [], len(self.tokens) if text else 0
+        self.show()
+        if not text:
+            return
+        self.status.set("Searching Google...")
+        query = search_query(text, self.inside.get())  # Tk values: main thread only.
+        for acct in self.tokens:
+            self.lane(("search", acct), lambda a=acct, n=self.search_id:
+                      self.search_account(a, query, n))
+
+    def search_account(self, acct, query, number):
+        error = None
+        try:
+            svc, page = self.svc(acct), None
+            while number == self.search_id:
+                res = run(svc.files().list(q=query, pageSize=1000, pageToken=page,
+                                           fields="nextPageToken,files(%s)" % FIELDS))
+                self.events.put((self.found, (number, acct, res.get("files", []))))
+                page = res.get("nextPageToken")
+                if not page:
+                    break
+        except Exception as exc:  # Local matches stay on screen.
+            error = "%s: %s" % (acct, exc)
+        self.events.put((self.search_done, (number, error)))
+
+    def found(self, result):
+        number, acct, items = result
+        if number == self.search_id and items:
+            self.remote.update({(acct, i["id"]): i for i in items})
+            self.show()
+
+    def search_done(self, result):
+        number, error = result
+        if number != self.search_id:
+            return
+        if error:
+            self.search_errors.append(error)
+        self.searching -= 1
+        if self.searching:
+            return
+        if self.search_errors:
+            self.status.set("Google search failed, local names shown for " +
+                            "; ".join(self.search_errors))
+        else:
+            self.status.set("Search done: %d item(s)" % len(self.rows))
+
+    def enter(self, event):
+        row = self.rows.get(self.list.identify_row(event.y))
+        if not row:
+            return
+        acct, item = row
+        if item["mimeType"] != FOLDER:
+            return self.open_file(acct, item)
+        for iid, node in self.nodes.items():
+            if node == (acct, item["id"]):
+                self.find.set("")
+                self.tree.see(iid)
+                self.tree.selection_set(iid)
+                return
+        self.status.set("Folder is not in the local database. Press Sync.")
+
+    def open_file(self, acct, item):
+        key = (acct, item["id"])
+        copy = self.opened.get(key)
+        if copy and copy[0] == stamp(item) and os.path.exists(copy[1]) \
+                and os.path.getmtime(copy[1]) == copy[2]:
+            return self.launch(copy[1])
+        ext = EXPORTS.get(item["mimeType"], (None, os.path.splitext(item["name"])[1]))[1]
+        if ext.rstrip(". ").lower() not in EXT_TYPES:
+            return messagebox.showinfo("Open", "This type does not open here. Use Download.")
+        if key not in self.opening:
+            self.opening.add(key)
+            self.status.set("Opening " + item["name"])
+            self.lane(("open", acct), lambda: self.fetch(key, item))
+
+    def fetch(self, key, item):
+        acct = key[0]
+        try:
+            svc = self.svc(acct)
+            now = run(svc.files().get(fileId=item["id"], fields=FIELDS))
+            self.cache.put(acct, now)
+            folder = os.path.join(OPEN_DIR, hashlib.sha1(
+                "|".join(key).encode("utf-8")).hexdigest()[:16])
+            os.makedirs(folder, exist_ok=True)
+            stem, ext = os.path.splitext(now["name"])
+            short = stem[:100] + ext[:10]  # Stay under the Windows path limit.
+            path = download(svc, dict(now, name=short), folder, self.report)
+            result = (key, item, now, path, None)
+        except Exception as exc:
+            result = (key, item, None, None, exc)
+        self.events.put((self.fetched, result))
+
+    def fetched(self, result):
+        key, item, now, path, error = result
+        self.opening.discard(key)
+        if error:
+            self.status.set("Open failed")
+            return messagebox.showerror("Open", "%s: %s" % (item["name"], error))
+        item.update(now)
+        self.opened[key] = (stamp(now), path, os.path.getmtime(path))
+        self.launch(path)
+
+    def launch(self, path):
+        if os.path.splitext(path)[1].lower() not in EXT_TYPES:
+            return messagebox.showinfo("Open", "This type does not open here. Use Download.")
+        try:
+            os.startfile(path)
+            self.status.set("Opened " + os.path.basename(path))
+        except OSError as exc:
+            messagebox.showerror("Open", "Windows could not open the file: %s" % exc)
 
     def selected(self):
         rows = [self.rows[i] for i in self.list.selection()]
@@ -395,15 +671,16 @@ class App:
         window, nodes, result = tk.Toplevel(self.root), {}, []
         window.title(title)
         window.geometry("420x450")
-        tree = ttk.Treeview(window, show="tree", selectmode="extended" if many else "browse")
-        tree.pack(fill="both", expand=True)
+        frame, tree = scrolled(window, 400, 400, show="tree",
+                               selectmode="extended" if many else "browse")
         self.fill_tree(tree, nodes)
 
         def accept():
             result.extend(nodes[i] for i in tree.selection() if nodes[i])
             window.destroy()
 
-        ttk.Button(window, text="OK", command=accept).pack()
+        ttk.Button(window, text="OK", command=accept).pack(side="bottom", pady=4)
+        frame.pack(fill="both", expand=True)
         window.grab_set()
         self.root.wait_window(window)
         return result
@@ -437,7 +714,14 @@ class App:
         self.pending -= 1
         self.status.set("%s: %d done, %d failed" % (label, count - len(errors), len(errors)))
         self.reload()
-        if errors:
+        if self.remote_text:
+            self.google_search()
+        if label in ("Sync", "Add account"):
+            text = "%s finished.\n%d account(s) synced, %d failed." % (
+                label, count - len(errors), len(errors))
+            show = messagebox.showwarning if errors else messagebox.showinfo
+            show(label, "\n".join([text] + errors[:15]))
+        elif errors:
             messagebox.showerror(label, "\n".join(errors[:15]))
 
     def poll(self):
@@ -453,10 +737,16 @@ class App:
         if self.pending:
             messagebox.showinfo("Busy", "Wait for the current tasks to finish.")
         else:
+            shutil.rmtree(OPEN_DIR, ignore_errors=True)
             self.root.destroy()
 
     def svc(self, acct):
-        return service(self.tokens[acct])
+        """One service per thread and account, reused to skip repeated setup."""
+        services = self.local.__dict__.setdefault("services", {})
+        token = self.tokens[acct]
+        if token not in services:
+            services[token] = service(token)
+        return services[token]
 
     def quota(self, acct, svc):
         about = run(svc.about().get(fields="storageQuota"))
@@ -495,6 +785,9 @@ class App:
             save_tokens(self.tokens)
             self.cache.clear(acct, account_too=True)
             self.cache.save()
+            self.find.set("")
+            self.remote, self.remote_text = {}, ""
+            self.search_id += 1
             self.reload()
 
     def sync_accounts(self, accounts):
@@ -626,7 +919,9 @@ class App:
                 svc = self.svc(acct)
                 self.fresh(svc, item)
                 run(svc.files().update(fileId=item["id"], body={"trashed": True}))
-                self.cache.delete(acct, item["id"])
+                # A trashed file must also leave the lists of accounts it was shared with.
+                for other in list(self.tokens) if item.get("ownedByMe") else [acct]:
+                    self.cache.delete(other, item["id"])
                 self.quota(acct, svc)
             steps.append((item["name"], step))
         self.submit("Trash", steps)
@@ -634,6 +929,9 @@ class App:
 
 def main():
     root = tk.Tk()
+    # Without a console an unexpected error would otherwise be invisible.
+    root.report_callback_exception = lambda kind, exc, trace: messagebox.showerror(
+        "Error", "%s: %s" % (kind.__name__, exc))
     try:
         App(root)
     except Exception as exc:

@@ -1,3 +1,23 @@
+## 2026-12-26
+0.6 Center the Accounts and Files blocks
+Why: owner asked. Files: gdrive_app.py project.md changelog.md
+Tested: cache test, 3.8 syntax, pyflakes, Linux UI with fake Drive; not tested: Windows 7, real Drive
+
+## 2026-12-26
+0.5 Name search by default, sync popup, colored blocks, no console
+Why: owner reported confusing results and layout. Files: gdrive_app.py gdrive_app.pyw md
+Tested: cache test, 3.8 syntax, pyflakes, Linux UI with fake Drive; not tested: Windows 7, real Drive
+
+## 2026-12-26
+0.4 Scrollbars, summary table, search row, no duplicate shared files
+Why: owner reported layout issues and duplicates. Files: gdrive_app.py md
+Tested: cache test, 3.8 syntax, pyflakes, Linux UI with fake Drive; not tested: Windows 7, real Drive
+
+## 2026-12-26
+0.3 Type and owner columns, open on double-click, Google search
+Why: view files and find them fast. Files: gdrive_app.py cache.py tests md
+Tested: cache test, 3.8 syntax, pyflakes, Linux UI with fake Drive; not tested: Windows 7, real Drive
+
 ## 2026-12-25
 0.2 One view for all accounts with encrypted local database
 Why: less network use, manual sync. Files: gdrive_app.py cache.py tests md

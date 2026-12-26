@@ -66,7 +66,11 @@ class Cache:
         return [json.loads(r[0]) for r in rows]
 
     def search(self, text):
-        text = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        rows = self._query("SELECT acct, data FROM files WHERE name LIKE ? ESCAPE '\\' "
-                           "ORDER BY name COLLATE NOCASE LIMIT 2000", ("%" + text + "%",))
+        """Items whose name contains every word of text."""
+        words = [w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                 for w in text.split()]
+        where = " AND ".join(["name LIKE ? ESCAPE '\\'"] * len(words)) or "1"
+        rows = self._query("SELECT acct, data FROM files WHERE %s "
+                           "ORDER BY name COLLATE NOCASE LIMIT 2000" % where,
+                           ["%%%s%%" % w for w in words])
         return [(a, json.loads(d)) for a, d in rows]
